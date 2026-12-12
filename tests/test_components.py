@@ -15,6 +15,8 @@ from core.extractor import (
     SubtitleSnippet,
     VideoMetadata,
     VideoTranscriptData,
+    extract_video_id,
+    fetch_single_video,
     fetch_video_upload_date,
     normalize_channel_url,
 )
@@ -79,6 +81,52 @@ class TestExtractor(unittest.TestCase):
         mock_ydl.extract_info.side_effect = Exception("Network error")
         date_err = fetch_video_upload_date("test_id")
         self.assertIsNone(date_err)
+
+    def test_extract_video_id(self):
+        self.assertEqual(extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ"), "dQw4w9WgXcQ")
+        self.assertEqual(extract_video_id("https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=42s&list=PL123"), "dQw4w9WgXcQ")
+        self.assertEqual(extract_video_id("https://m.youtube.com/watch?v=dQw4w9WgXcQ"), "dQw4w9WgXcQ")
+        self.assertEqual(extract_video_id("https://youtu.be/dQw4w9WgXcQ?si=abc"), "dQw4w9WgXcQ")
+        self.assertEqual(extract_video_id("https://www.youtube.com/shorts/abcDEF_1234"), "abcDEF_1234")
+        self.assertEqual(extract_video_id("https://www.youtube.com/live/abcDEF-1234?feature=share"), "abcDEF-1234")
+        self.assertEqual(extract_video_id("https://www.youtube.com/embed/dQw4w9WgXcQ"), "dQw4w9WgXcQ")
+        # Channel URLs and invalid strings should return None
+        self.assertIsNone(extract_video_id("https://www.youtube.com/@test"))
+        self.assertIsNone(extract_video_id("https://www.youtube.com/@test/videos"))
+        self.assertIsNone(extract_video_id("https://www.youtube.com/channel/UC1234567890"))
+        self.assertIsNone(extract_video_id(""))
+
+    @patch("core.extractor.yt_dlp.YoutubeDL")
+    def test_fetch_single_video(self, mock_ydl_cls):
+        mock_ydl = MagicMock()
+        mock_ydl_cls.return_value.__enter__.return_value = mock_ydl
+
+        # 1. Success case
+        mock_ydl.extract_info.return_value = {
+            "id": "dQw4w9WgXcQ",
+            "title": "Sample Video",
+            "channel": "Sample Channel",
+            "channel_url": "https://www.youtube.com/@sample",
+            "upload_date": "20260115",
+            "duration": 180,
+            "description": "Sample description",
+        }
+        meta = fetch_single_video("https://youtu.be/dQw4w9WgXcQ")
+        self.assertIsNotNone(meta)
+        self.assertEqual(meta.video_id, "dQw4w9WgXcQ")
+        self.assertEqual(meta.title, "Sample Video")
+        self.assertEqual(meta.channel, "Sample Channel")
+        self.assertEqual(meta.upload_date, "20260115")
+        self.assertEqual(meta.url, "https://www.youtube.com/watch?v=dQw4w9WgXcQ")
+
+        # 2. Empty response case
+        mock_ydl.extract_info.return_value = None
+        self.assertIsNone(fetch_single_video("https://www.youtube.com/watch?v=dQw4w9WgXcQ"))
+
+        # 3. Exception case
+        mock_ydl.extract_info.side_effect = Exception("Video unavailable")
+        with self.assertRaises(RuntimeError):
+            fetch_single_video("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
 
 class TestSummarizer(unittest.TestCase):
