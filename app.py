@@ -137,6 +137,13 @@ with st.sidebar:
         help="出力先にすでに存在する動画の再取得・再生成をスキップし、未処理分のみを高速に実行します。",
     )
 
+    cross_dir_skip_option = st.checkbox(
+        "動画IDで横断重複スキップ (サブフォルダ・リネーム対応)",
+        value=True,
+        disabled=not skip_existing_option,
+        help="ONにすると ./output/knowledge 配下のサブフォルダや手動リネーム済みファイル、投稿日オプション違いのファイルも YAML Frontmatter の video_id で検出してスキップします。",
+    )
+
     bypass_subtitles_to_audio = st.checkbox(
         "最初から音声モードで取得 (字幕APIをバイパス)",
         value=False,
@@ -297,6 +304,13 @@ if submit_button:
                 f"⏳ {reason}を検知。{wait_sec:.0f}秒待機して再試行します (試行 {attempt}/3)..."
             )
 
+        video_id_index: Dict[str, Path] = {}
+        if skip_existing_option and cross_dir_skip_option:
+            video_id_index = exporter.build_video_id_index(
+                search_roots=[exporter.output_dir, "./output/knowledge"]
+            )
+            append_log(f"🔎 既存ナレッジの video_id インデックスを構築しました ({len(video_id_index)} 件検出)。")
+
         stopped_due_to_quota = False
         for idx, video in enumerate(videos, start=1):
             progress_ratio = idx / total_videos
@@ -307,6 +321,31 @@ if submit_button:
                     f"**⏳ [{idx}/{total_videos}] 処理中: [{video.title}]({video.url})**"
                 )
 
+            # 0a. 動画IDベースの横断重複スキップ判定（投稿日取得より前に実行して通信を節約）
+            if skip_existing_option and cross_dir_skip_option:
+                existing_path = video_id_index.get(video.video_id)
+                if existing_path and existing_path.exists():
+                    try:
+                        existing_content = existing_path.read_text(encoding="utf-8")
+                        saved_files[existing_path.name] = existing_content
+                        st.session_state.results.append(
+                            {
+                                "title": video.title,
+                                "video_id": video.video_id,
+                                "url": video.url,
+                                "path": str(existing_path),
+                                "filename": existing_path.name,
+                                "content": existing_content,
+                            }
+                        )
+                        st.session_state.stats["skipped_existing"] += 1
+                        append_log(
+                            f"⏩ [{idx}/{total_videos}] 既存動画 (video_id: {video.video_id}) を検出したためスキップ: {existing_path.name}"
+                        )
+                        continue
+                    except Exception:
+                        pass
+
             # 投稿日補完: upload_date が未設定ならオンデマンド取得
             if not video.upload_date:
                 fetched_date = fetch_video_upload_date(video.video_id)
@@ -316,8 +355,8 @@ if submit_button:
             filename = generate_filename(video, prefix_date=prefix_date_option)
             target_file_path = exporter.output_dir / filename
 
-            # 0. 既存ファイルスキップ判定 (差分実行)
-            if skip_existing_option and target_file_path.exists():
+            # 0b. 従来モード: 出力先ディレクトリ内のパス完全一致スキップ判定
+            if skip_existing_option and not cross_dir_skip_option and target_file_path.exists():
                 try:
                     existing_content = target_file_path.read_text(encoding="utf-8")
                     saved_files[filename] = existing_content
@@ -462,6 +501,7 @@ if submit_button:
             try:
                 saved_path = exporter.save_markdown(filename, markdown_content)
                 saved_files[filename] = markdown_content
+                video_id_index[video.video_id] = saved_path
                 st.session_state.results.append(
                     {
                         "title": video.title,

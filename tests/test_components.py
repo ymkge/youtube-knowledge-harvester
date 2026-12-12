@@ -7,6 +7,7 @@ import zipfile
 
 from core.exporter import (
     MarkdownExporter,
+    extract_video_id_from_markdown,
     format_duration,
     generate_filename,
     sanitize_filename,
@@ -342,6 +343,70 @@ class TestExporter(unittest.TestCase):
         self.assertEqual(format_duration(3600), "1時間0分0秒")
         self.assertEqual(format_duration(3665), "1時間1分5秒")
         self.assertEqual(format_duration(-5), "0秒")
+
+    def test_extract_video_id_from_markdown(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+
+            # 1. Quoted video_id in frontmatter (renamed file)
+            f1 = tmp / "my_custom_note.md"
+            f1.write_text('---\ntitle: "Test"\nvideo_id: "dQw4w9WgXcQ"\n---\n# Body\n', encoding="utf-8")
+            self.assertEqual(extract_video_id_from_markdown(f1), "dQw4w9WgXcQ")
+
+            # 2. Unquoted video_id in frontmatter
+            f2 = tmp / "another_note.md"
+            f2.write_text("---\ntitle: Test\nvideo_id: abcDEF_1234\n---\n# Body\n", encoding="utf-8")
+            self.assertEqual(extract_video_id_from_markdown(f2), "abcDEF_1234")
+
+            # 3. No frontmatter, dated filename fallback
+            f3 = tmp / "20260115_xyz12345678.md"
+            f3.write_text("# No frontmatter\n", encoding="utf-8")
+            self.assertEqual(extract_video_id_from_markdown(f3), "xyz12345678")
+
+            # 4. No frontmatter, exact 11-char filename fallback
+            f4 = tmp / "AbCdEfGhIjK.md"
+            f4.write_text("# Plain\n", encoding="utf-8")
+            self.assertEqual(extract_video_id_from_markdown(f4), "AbCdEfGhIjK")
+
+            # 5. Unrelated markdown file should return None
+            f5 = tmp / "notes.md"
+            f5.write_text("# Random note\n", encoding="utf-8")
+            self.assertIsNone(extract_video_id_from_markdown(f5))
+
+    def test_build_video_id_index(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            base = Path(tmpdir)
+            root_dir = base / "knowledge"
+            sub_dir = root_dir / "channel_a"
+            target_dir = base / "custom_out"
+            sub_dir.mkdir(parents=True)
+            target_dir.mkdir(parents=True)
+
+            # File in subfolder (renamed)
+            renamed = sub_dir / "custom_name.md"
+            renamed.write_text('---\nvideo_id: "vidAAAAAAA1"\n---\n# Sub\n', encoding="utf-8")
+
+            # Duplicate video_id in both root_dir and target_dir -> target_dir must win
+            in_root = root_dir / "20260101_vidBBBBBBB2.md"
+            in_root.write_text('---\nvideo_id: "vidBBBBBBB2"\n---\n# Root\n', encoding="utf-8")
+            in_target = target_dir / "vidBBBBBBB2.md"
+            in_target.write_text('---\nvideo_id: "vidBBBBBBB2"\n---\n# Target\n', encoding="utf-8")
+
+            # Unrelated file ignored
+            (root_dir / "notes.md").write_text("# ignore me\n", encoding="utf-8")
+
+            exporter = MarkdownExporter(output_dir=target_dir)
+            index = exporter.build_video_id_index(search_roots=[target_dir, root_dir])
+
+            self.assertEqual(len(index), 2)
+            self.assertEqual(index["vidAAAAAAA1"], renamed.resolve())
+            self.assertEqual(index["vidBBBBBBB2"], in_target.resolve())
 
 
 if __name__ == "__main__":
