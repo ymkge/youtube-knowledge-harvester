@@ -99,8 +99,8 @@ streamlit run app.py
 
 ## 🖥️ 使い方
 
-1. **YouTubeチャンネルURL**: 対象チャンネルのURLを入力（例: `https://www.youtube.com/@channel_name`）
-2. **取得動画件数**: 直近何件の動画を取得するか指定（デフォルト: 50件、範囲: 1〜200件）
+1. **YouTubeチャンネルURL または 単体動画URL**: 対象チャンネルのURL（例: `https://www.youtube.com/@channel_name`）または単体動画のURL（例: `https://www.youtube.com/watch?v=...`、`https://youtu.be/...`、`https://www.youtube.com/shorts/...`）を入力します（種別は自動判別されます）
+2. **取得動画件数**: チャンネルURL指定時に直近何件の動画を取得するか指定（デフォルト: 50件、範囲: 1〜200件。単体動画URL指定時は無視されます）
 3. **ローカル出力先ディレクトリ**: Markdownファイルの保存先（デフォルト: `./output/knowledge/`。存在しないサブディレクトリも自動作成されます）
 4. **サイドバー詳細設定**:
    - **Gemini モデル**: `gemini-flash-lite-latest`（デフォルト）または `gemini-flash-latest` を選択

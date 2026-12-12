@@ -18,7 +18,9 @@ from core.extractor import (
     VideoTranscriptData,
     YouTubeIpBlockedException,
     download_video_audio,
+    extract_video_id,
     fetch_channel_videos,
+    fetch_single_video,
     fetch_video_transcript,
     fetch_video_upload_date,
 )
@@ -162,9 +164,9 @@ st.markdown(
 
 with st.form("harvester_form"):
     channel_url = st.text_input(
-        "YouTubeチャンネルURL *",
-        placeholder="https://www.youtube.com/@channel_name または https://www.youtube.com/channel/UC...",
-        help="抽出対象のYouTubeチャンネルURLを入力してください。",
+        "YouTubeチャンネルURL または 単体動画URL *",
+        placeholder="https://www.youtube.com/@channel_name または https://www.youtube.com/watch?v=...",
+        help="チャンネルURL（一括取得）または単体動画URL（watch?v=, youtu.be/, shorts/ 等）を入力してください。種別は自動判別されます。",
     )
 
     col1, col2 = st.columns(2)
@@ -175,7 +177,7 @@ with st.form("harvester_form"):
             max_value=200,
             value=50,
             step=5,
-            help="取得する最新動画の件数を指定します（1〜200）。",
+            help="チャンネルURL指定時に取得する最新動画の件数です（1〜200）。単体動画URL指定時は無視されます。",
         )
     with col2:
         output_dir = st.text_input(
@@ -194,7 +196,7 @@ with st.form("harvester_form"):
 # ----------------- Processing Logic -----------------
 if submit_button:
     if not channel_url.strip():
-        st.error("YouTubeチャンネルURLを入力してください。")
+        st.error("YouTubeチャンネルURLまたは単体動画URLを入力してください。")
     elif not env_api_key:
         st.error("⚠️ Gemini API Key が設定されていません。プロジェクト直下の .env ファイルに GEMINI_API_KEY を設定してください。")
     else:
@@ -229,27 +231,50 @@ if submit_button:
             log_placeholder.markdown("\n".join(st.session_state.logs[-20:]))
 
         start_time = time.time()
-        with status_container.container():
-            st.info("📡 チャンネル動画一覧を取得中...")
+        input_url = channel_url.strip()
+        single_video_id = extract_video_id(input_url)
 
-        try:
-            videos: List[VideoMetadata] = fetch_channel_videos(
-                channel_url=channel_url.strip(),
-                max_results=int(max_videos),
-            )
-        except Exception as e:
-            st.error(f"チャンネル走査中にエラーが発生しました: {e}")
-            st.session_state.is_processing = False
-            st.stop()
+        if single_video_id:
+            with status_container.container():
+                st.info(f"🎬 単体動画のメタデータを取得中... ({single_video_id})")
+            try:
+                single_video = fetch_single_video(input_url)
+            except Exception as e:
+                st.error(f"動画情報の取得中にエラーが発生しました: {e}")
+                st.session_state.is_processing = False
+                st.stop()
 
-        if not videos:
-            st.warning("動画が見つかりませんでした。URLを確認してください。")
-            st.session_state.is_processing = False
-            st.stop()
+            if not single_video:
+                st.warning("動画情報が見つかりませんでした。URLを確認してください。")
+                st.session_state.is_processing = False
+                st.stop()
 
-        total_videos = len(videos)
-        st.session_state.stats["total"] = total_videos
-        append_log(f"✅ 合計 {total_videos} 件の動画メタデータを検出しました。順次字幕取得・要約を開始します。")
+            videos: List[VideoMetadata] = [single_video]
+            total_videos = 1
+            st.session_state.stats["total"] = total_videos
+            append_log(f"✅ 単体動画を検出しました: {single_video.title} ({single_video.video_id})。取得・要約を開始します。")
+        else:
+            with status_container.container():
+                st.info("📡 チャンネル動画一覧を取得中...")
+
+            try:
+                videos: List[VideoMetadata] = fetch_channel_videos(
+                    channel_url=input_url,
+                    max_results=int(max_videos),
+                )
+            except Exception as e:
+                st.error(f"チャンネル走査中にエラーが発生しました: {e}")
+                st.session_state.is_processing = False
+                st.stop()
+
+            if not videos:
+                st.warning("動画が見つかりませんでした。URLを確認してください。")
+                st.session_state.is_processing = False
+                st.stop()
+
+            total_videos = len(videos)
+            st.session_state.stats["total"] = total_videos
+            append_log(f"✅ 合計 {total_videos} 件の動画メタデータを検出しました。順次字幕取得・要約を開始します。")
 
         saved_files: Dict[str, str] = {}
         processed_count = 0  # 実アクセス（字幕取得・API呼び出し）を行った件数カウント

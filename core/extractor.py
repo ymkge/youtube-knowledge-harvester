@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import re
 from typing import Any, List, Optional
+from urllib.parse import parse_qs, urlparse
 from pydantic import BaseModel, Field
 import yt_dlp
 from youtube_transcript_api import (
@@ -71,6 +72,94 @@ def normalize_channel_url(url: str) -> str:
     if cleaned.endswith(("/videos", "/streams", "/shorts")):
         return cleaned
     return f"{cleaned}/videos"
+
+
+def extract_video_id(url: str) -> Optional[str]:
+    """Extract YouTube video ID from a single video URL.
+
+    Supports watch?v=, youtu.be/, shorts/, live/, and embed/ URL formats.
+    Returns None for channel URLs or non-video URLs.
+    """
+    if not url or not url.strip():
+        return None
+
+    raw = url.strip()
+    parsed = urlparse(raw)
+    host = parsed.netloc.lower()
+    path = parsed.path
+
+    candidate: Optional[str] = None
+    if host in ("youtu.be", "www.youtu.be"):
+        seg = path.lstrip("/").split("/")[0]
+        candidate = seg or None
+    elif host in ("youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"):
+        if path == "/watch":
+            v_values = parse_qs(parsed.query).get("v")
+            if v_values:
+                candidate = v_values[0]
+        else:
+            for prefix in ("/shorts/", "/live/", "/embed/"):
+                if path.startswith(prefix):
+                    seg = path[len(prefix):].split("/")[0]
+                    candidate = seg or None
+                    break
+
+    if candidate and re.fullmatch(r"[A-Za-z0-9_-]{6,20}", candidate):
+        return candidate
+    return None
+
+
+def fetch_single_video(video_url: str) -> Optional[VideoMetadata]:
+    """Fetch metadata for a single YouTube video using yt-dlp without downloading.
+
+    Args:
+        video_url: Target single YouTube video URL.
+
+    Returns:
+        VideoMetadata object, or None if no metadata was returned.
+    """
+    video_id = extract_video_id(video_url)
+    target_url = f"https://www.youtube.com/watch?v={video_id}" if video_id else video_url.strip()
+
+    ydl_opts = {
+        "extract_flat": True,
+        "skip_download": True,
+        "noplaylist": True,
+        "quiet": True,
+        "no_warnings": True,
+    }
+
+    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        try:
+            info = ydl.extract_info(target_url, download=False)
+        except Exception as e:
+            logger.error(f"Failed to fetch single video metadata from {target_url}: {e}")
+            raise RuntimeError(f"動画情報の取得に失敗しました: {e}") from e
+
+        if not info:
+            return None
+
+        resolved_id = info.get("id") or video_id
+        if not resolved_id:
+            return None
+
+        title = info.get("title") or f"Video {resolved_id}"
+        channel = info.get("channel") or info.get("uploader") or "Unknown Channel"
+        channel_url = info.get("channel_url") or info.get("uploader_url")
+        upload_date = info.get("upload_date")
+        duration = info.get("duration")
+        description = info.get("description")
+
+        return VideoMetadata(
+            video_id=resolved_id,
+            title=title,
+            url=f"https://www.youtube.com/watch?v={resolved_id}",
+            channel=channel,
+            channel_url=channel_url,
+            upload_date=upload_date,
+            duration=duration,
+            description=description,
+        )
 
 
 def fetch_channel_videos(channel_url: str, max_results: int = 50) -> List[VideoMetadata]:
