@@ -16,8 +16,12 @@ from core.extractor import (
     SubtitleSnippet,
     VideoMetadata,
     VideoTranscriptData,
+    YouTubeIpBlockedException,
+    download_video_audio,
     extract_video_id,
+    fetch_channel_videos,
     fetch_single_video,
+    fetch_video_transcript,
     fetch_video_upload_date,
     normalize_channel_url,
 )
@@ -129,6 +133,209 @@ class TestExtractor(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             fetch_single_video("https://www.youtube.com/watch?v=dQw4w9WgXcQ")
 
+    @patch("core.extractor.yt_dlp.YoutubeDL")
+    def test_fetch_channel_videos(self, mock_ydl_cls):
+        mock_ydl = MagicMock()
+        mock_ydl_cls.return_value.__enter__.return_value = mock_ydl
+
+        # 1. Success case: skips None entries, completes missing URL, respects max_results
+        mock_ydl.extract_info.return_value = {
+            "channel": "Test Channel",
+            "entries": [
+                None,
+                {"id": "vid11111111", "title": "Video 1", "upload_date": "20260101"},
+                {"id": "vid22222222", "title": "Video 2", "url": "https://www.youtube.com/watch?v=vid22222222"},
+                {"id": "vid33333333", "title": "Video 3"},
+            ],
+        }
+        videos = fetch_channel_videos("https://www.youtube.com/@test", max_results=2)
+        self.assertEqual(len(videos), 2)
+        self.assertEqual(videos[0].video_id, "vid11111111")
+        self.assertEqual(videos[0].channel, "Test Channel")
+        self.assertEqual(videos[0].url, "https://www.youtube.com/watch?v=vid11111111")
+        self.assertEqual(videos[1].video_id, "vid22222222")
+
+        # 2. Empty response case
+        mock_ydl.extract_info.return_value = None
+        self.assertEqual(fetch_channel_videos("https://www.youtube.com/@test"), [])
+
+        # 3. Exception case
+        mock_ydl.extract_info.side_effect = Exception("Channel not found")
+        with self.assertRaises(RuntimeError):
+            fetch_channel_videos("https://www.youtube.com/@test")
+
+    @patch("core.extractor._get_api_client")
+    def test_fetch_video_transcript_fallback_order(self, mock_get_client):
+        from types import SimpleNamespace
+
+        meta = VideoMetadata(
+            video_id="abc12345678",
+            title="Fallback Test",
+            url="https://www.youtube.com/watch?v=abc12345678",
+        )
+
+        def make_transcript(lang, is_gen, items):
+            t = MagicMock()
+            t.language_code = lang
+            t.is_generated = is_gen
+            t.fetch.return_value = items
+            return t
+
+        def setup_mock_list(
+            ja_manual=None, ja_gen=None, en_manual=None, en_gen=None, others=None
+        ):
+            tlist = MagicMock()
+            tlist.find_manually_created_transcript.side_effect = lambda langs: (
+                ja_manual if "ja" in langs and ja_manual else
+                en_manual if "en" in langs and en_manual else
+                (_ for _ in ()).throw(Exception("not found"))
+            )
+            tlist.find_generated_transcript.side_effect = lambda langs: (
+                ja_gen if "ja" in langs and ja_gen else
+                en_gen if "en" in langs and en_gen else
+                (_ for _ in ()).throw(Exception("not found"))
+            )
+            tlist.__iter__.return_value = iter(others or [])
+            mock_api = MagicMock()
+            mock_api.list.return_value = tlist
+            mock_get_client.return_value = mock_api
+
+        # Ensure v1.x path (no classmethod list_transcripts)
+        with patch("core.extractor.YouTubeTranscriptApi") as mock_cls:
+            del mock_cls.list_transcripts
+
+            # 1. Japanese manual (v1.x object snippets + blank text filtered)
+            setup_mock_list(
+                ja_manual=make_transcript(
+                    "ja",
+                    False,
+                    [
+                        SimpleNamespace(text=" こんにちは ", start=1.0, duration=2.0),
+                        SimpleNamespace(text="   ", start=3.0, duration=1.0),
+                    ],
+                )
+            )
+            res = fetch_video_transcript(meta)
+            self.assertIsNotNone(res)
+            self.assertEqual(res.language, "ja")
+            self.assertFalse(res.is_generated)
+            self.assertEqual(len(res.subtitles), 1)
+            self.assertEqual(res.subtitles[0].text, "こんにちは")
+
+            # 2. Japanese auto-generated (v0.x dict snippets)
+            setup_mock_list(
+                ja_gen=make_transcript(
+                    "ja", True, [{"text": "自動字幕", "start": 5.0, "duration": 2.0}]
+                )
+            )
+            res = fetch_video_transcript(meta)
+            self.assertEqual(res.language, "ja")
+            self.assertTrue(res.is_generated)
+
+            # 3. English manual
+            setup_mock_list(
+                en_manual=make_transcript(
+                    "en", False, [{"text": "Hello", "start": 0.0, "duration": 1.0}]
+                )
+            )
+            res = fetch_video_transcript(meta)
+            self.assertEqual(res.language, "en")
+            self.assertFalse(res.is_generated)
+
+            # 4. English auto-generated
+            setup_mock_list(
+                en_gen=make_transcript(
+                    "en", True, [{"text": "Auto hello", "start": 0.0, "duration": 1.0}]
+                )
+            )
+            res = fetch_video_transcript(meta)
+            self.assertEqual(res.language, "en")
+            self.assertTrue(res.is_generated)
+
+            # 5. Any other available transcript
+            setup_mock_list(
+                others=[
+                    make_transcript(
+                        "fr", True, [{"text": "Bonjour", "start": 0.0, "duration": 1.0}]
+                    )
+                ]
+            )
+            res = fetch_video_transcript(meta)
+            self.assertEqual(res.language, "fr")
+            self.assertTrue(res.is_generated)
+
+    @patch("time.sleep")
+    @patch("core.extractor._get_api_client")
+    def test_fetch_video_transcript_errors_and_ip_block(self, mock_get_client, mock_sleep):
+        from youtube_transcript_api import TranscriptsDisabled
+
+        meta = VideoMetadata(
+            video_id="err12345678",
+            title="Error Test",
+            url="https://www.youtube.com/watch?v=err12345678",
+        )
+
+        with patch("core.extractor.YouTubeTranscriptApi") as mock_cls:
+            del mock_cls.list_transcripts
+
+            # 1. TranscriptsDisabled -> returns None
+            mock_api = MagicMock()
+            mock_api.list.side_effect = TranscriptsDisabled("err12345678")
+            mock_get_client.return_value = mock_api
+            self.assertIsNone(fetch_video_transcript(meta))
+
+            # 2. IP block on list() -> retries then raises YouTubeIpBlockedException
+            mock_api.list.side_effect = Exception("YouTube is blocking requests from your IP (429)")
+            with self.assertRaises(YouTubeIpBlockedException):
+                fetch_video_transcript(meta, max_retries=2)
+            self.assertEqual(mock_api.list.call_count, 3)  # 1 (disabled) + 2 (retries)
+            mock_sleep.assert_called_with(3.0)
+
+            # 3. IP block on selected_transcript.fetch() -> retries then raises YouTubeIpBlockedException
+            t = MagicMock()
+            t.language_code = "ja"
+            t.fetch.side_effect = Exception("429 Too Many Requests")
+            tlist = MagicMock()
+            tlist.find_manually_created_transcript.return_value = t
+            mock_api.list.side_effect = None
+            mock_api.list.return_value = tlist
+            with self.assertRaises(YouTubeIpBlockedException):
+                fetch_video_transcript(meta, max_retries=2)
+            self.assertEqual(t.fetch.call_count, 2)
+
+    @patch("core.extractor.yt_dlp.YoutubeDL")
+    def test_download_video_audio(self, mock_ydl_cls):
+        import tempfile
+        from pathlib import Path
+
+        meta = VideoMetadata(
+            video_id="aud12345678",
+            title="Audio Test",
+            url="https://www.youtube.com/watch?v=aud12345678",
+        )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            mock_ydl = MagicMock()
+            mock_ydl_cls.return_value.__enter__.return_value = mock_ydl
+
+            # 1. Success case: create dummy downloaded file
+            def fake_download(_urls):
+                (Path(tmpdir) / f"ykh_audio_{meta.video_id}.webm").write_bytes(b"audio-bytes")
+
+            mock_ydl.download.side_effect = fake_download
+            result = download_video_audio(meta, target_dir=tmpdir)
+            self.assertIsNotNone(result)
+            self.assertEqual(result.name, f"ykh_audio_{meta.video_id}.webm")
+
+            # 2. File missing after download -> returns None
+            result.unlink()
+            mock_ydl.download.side_effect = None
+            self.assertIsNone(download_video_audio(meta, target_dir=tmpdir))
+
+            # 3. Exception during download -> returns None
+            mock_ydl.download.side_effect = Exception("Download failed")
+            self.assertIsNone(download_video_audio(meta, target_dir=tmpdir))
+
 
 class TestSummarizer(unittest.TestCase):
     def test_format_published_date(self):
@@ -204,6 +411,50 @@ class TestSummarizer(unittest.TestCase):
         self.assertIn("config", kwargs)
         self.assertEqual(kwargs["config"].mime_type, "audio/webm")
         mock_client.files.delete.assert_called_once_with(name="files/test_audio_123")
+
+    @patch("core.summarizer.genai.Client")
+    def test_summarize_audio_quota_exhaustion_raises_immediately(self, mock_client_cls):
+        from core.summarizer import GeminiQuotaExhaustedException, GeminiSummarizer
+        import tempfile
+
+        mock_client = MagicMock()
+        mock_client_cls.return_value = mock_client
+
+        mock_file = MagicMock()
+        mock_file.name = "files/test_audio_quota"
+        mock_file.state = "ACTIVE"
+        mock_client.files.upload.return_value = mock_file
+
+        mock_client.models.generate_content.side_effect = Exception(
+            "429 RESOURCE_EXHAUSTED. Quota exceeded for metric: "
+            "generativelanguage.googleapis.com/generate_content_free_tier_requests, limit: 20"
+        )
+
+        summarizer = GeminiSummarizer(api_key="fake-key")
+        meta = VideoMetadata(
+            video_id="aud_quota_1",
+            title="Audio Quota Test",
+            url="https://www.youtube.com/watch?v=aud_quota_1",
+        )
+
+        retry_count = 0
+        def on_retry(att, wait, err):
+            nonlocal retry_count
+            retry_count += 1
+
+        with tempfile.NamedTemporaryFile(suffix=".webm") as tmp:
+            with self.assertRaises(GeminiQuotaExhaustedException):
+                summarizer.summarize_audio(
+                    audio_path=tmp.name,
+                    metadata=meta,
+                    max_retries=3,
+                    on_retry=on_retry,
+                )
+
+        # Should propagate GeminiQuotaExhaustedException (not RuntimeError), skip retries, and delete remote file
+        self.assertEqual(retry_count, 0)
+        self.assertEqual(mock_client.models.generate_content.call_count, 1)
+        mock_client.files.delete.assert_called_once_with(name="files/test_audio_quota")
 
     @patch("core.summarizer.genai.Client")
     def test_summarize_success(self, mock_client_cls):
