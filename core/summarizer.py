@@ -446,6 +446,8 @@ summary: "動画全体の要約を150字程度で簡潔かつ具体的に記述�
                         continue
                     raise e
 
+        except GeminiQuotaExhaustedException:
+            raise
         except Exception as e:
             logger.error(f"Gemini API audio summarization failed for {metadata.video_id}: {e}")
             raise RuntimeError(f"Gemini APIによる音声要約に失敗しました: {e}") from e
